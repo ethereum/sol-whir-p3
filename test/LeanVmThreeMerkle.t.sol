@@ -172,6 +172,51 @@ contract ThreeMerkleTest is Test {
         assertEq(oldNext, newNext);
     }
 
+    function testFirstSharedParentAndDuplicateRanks() public view {
+        // At height 6, 1 and 9 merge after three unpaired levels.
+        // The branch containing 42 remains separate until the last level.
+        bool[] memory selected = new bool[](64);
+        selected[1] = true;
+        selected[9] = true;
+        selected[42] = true;
+        uint256[] memory indices = new uint256[](5);
+        indices[0] = 42;
+        indices[1] = 9;
+        indices[2] = 9;
+        indices[3] = 1;
+        indices[4] = 42;
+        uint256[] memory expected = new uint256[](5);
+        expected[0] = 2;
+        expected[1] = 1;
+        expected[2] = 1;
+        expected[4] = 2;
+
+        bytes memory proof;
+        bytes32[3] memory roots;
+        for (uint256 tree; tree < 3; ++tree) {
+            (bytes memory batch, bytes32 root) = fullTree(17, tree, 6, 3, selected);
+            proof = bytes.concat(proof, batch);
+            roots[tree] = root;
+        }
+        (, uint256[] memory pairRows, uint256 pairEnd) = h.baseline(proof, 3, 6, indices, roots);
+        assertEq(pairRows, expected);
+        assertEq(pairEnd, proof.length);
+        bytes memory framed = bytes.concat(hex"123456", proof, hex"abcdef");
+        (uint256[] memory rows, uint256 span, uint256 end) =
+            h.candidateAt(framed, 3, 3, 6, indices, roots);
+        assertEq(rows, expected);
+        assertEq(span * 3, proof.length);
+        assertEq(end, 3 + proof.length);
+    }
+
+    function testRejectHighBitsBeforePackingIndex() public {
+        Fixture memory f = load(0);
+        // Truncating to 32 bits before checking would retain the original valid leaf.
+        f.indices[1] |= uint256(1) << 255;
+        vm.expectRevert(bytes("MERKLE_INDEX"));
+        h.candidate(f.proof, f.width, f.height, f.indices, f.roots);
+    }
+
     function fullTree(
         uint256 seed,
         uint256 tree,

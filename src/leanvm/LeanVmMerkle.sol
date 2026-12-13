@@ -26,17 +26,10 @@ library LeanVmMerkle {
         leafOffsets = new uint256[](indices.length);
         uint256 scratchStart;
         assembly ("memory-safe") { scratchStart := mload(0x40) }
-        (uint256[] memory sorted, uint256 unique) = _sortedUnique(height, indices);
+        (uint256[] memory sorted, uint256 unique) = _indexRows(height, indices, leafOffsets);
         uint256 rowBytes = leafScalars * 4;
         for (uint256 i; i < indices.length; ++i) {
-            uint256 low;
-            uint256 high = unique;
-            while (low < high) {
-                uint256 middle = (low + high) >> 1;
-                if (sorted[middle] < indices[i]) low = middle + 1;
-                else high = middle;
-            }
-            leafOffsets[i] = offset + low * rowBytes;
+            leafOffsets[i] = offset + leafOffsets[i] * rowBytes;
         }
         bytes32[] memory hashes = new bytes32[](unique);
         nextOffset = _openCanonicalBatch(
@@ -68,17 +61,8 @@ library LeanVmMerkle {
         rowNumbers = new uint256[](indices.length);
         uint256 scratchStart;
         assembly ("memory-safe") { scratchStart := mload(0x40) }
-        (uint256[] memory sorted, uint256 unique) = _sortedUnique(height, indices);
-        for (uint256 i; i < indices.length; ++i) {
-            uint256 low;
-            uint256 high = unique;
-            while (low < high) {
-                uint256 middle = (low + high) >> 1;
-                if (sorted[middle] < indices[i]) low = middle + 1;
-                else high = middle;
-            }
-            rowNumbers[i] = low;
-        }
+        (uint256[] memory sorted, uint256 unique) = _indexRows(height, indices, rowNumbers);
+
 
         // The single-root path may use `sorted` as its in-place node frontier.
         // Keep it intact here so the second root can reuse the same geometry.
@@ -120,7 +104,7 @@ library LeanVmMerkle {
         rowNumbers = new uint256[](indices.length);
         uint256 scratchStart;
         assembly ("memory-safe") { scratchStart := mload(0x40) }
-        (uint256[] memory nodes, uint256 unique) = _sortedUnique(height, indices);
+        (uint256[] memory nodes, uint256 unique) = _indexRows(height, indices, rowNumbers);
         uint256 internalNodes = height;
         for (uint256 i = 1; i < unique; ++i) {
             uint256 x = nodes[i] ^ nodes[i - 1];
@@ -150,16 +134,7 @@ library LeanVmMerkle {
         batchBytes = unique * rowBytes + (internalNodes + 1 - unique) * 30;
         nextOffset = offset + 3 * batchBytes;
         require(nextOffset <= proof.length, "MERKLE_END");
-        for (uint256 i; i < indices.length; ++i) {
-            uint256 low;
-            uint256 high = unique;
-            while (low < high) {
-                uint256 middle = (low + high) >> 1;
-                if (nodes[middle] < indices[i]) low = middle + 1;
-                else high = middle;
-            }
-            rowNumbers[i] = low;
-        }
+
         _openCanonicalThree(proof, offset, leafScalars, height, nodes, unique, batchBytes, roots);
         assembly ("memory-safe") { mstore(0x40, scratchStart) }
     }
@@ -233,7 +208,55 @@ library LeanVmMerkle {
             let digests := add(hashes, 32)
             let buffer := add(scratch, 32)
             mstore8(buffer, 1)
-            for { let level := 0 } lt(level, height) { level := add(level, 1) } {
+
+            let prefix := height
+            // Sorted unique leaves have distinct ancestors after shifting by
+            // prefix. Only adjacent pairs need comparing.
+            for { let j := 1 } lt(j, live) { j := add(j, 1) } {
+                let here := add(nodeWords, shl(5, j))
+                let diff := xor(mload(here), mload(sub(here, 32)))
+                for {} and(gt(prefix, 0), iszero(shr(prefix, diff))) {} {
+                    prefix := sub(prefix, 1)
+                }
+            }
+            if prefix {
+                // Siblings remain level-major, with one 30-byte slot per live leaf.
+                let stride := mul(30, live)
+                for { let i := 0 } lt(i, live) { i := add(i, 1) } {
+                    let slot := add(nodeWords, shl(5, i))
+                    let branch := mload(slot)
+                    let base := add(digests, mul(i, 96))
+                    let h0 := mload(add(base, 0))
+                    let h1 := mload(add(base, 32))
+                    let h2 := mload(add(base, 64))
+                    let src := add(add(proof.offset, proofCursor), mul(i, 30))
+                    let end := add(src, mul(prefix, stride))
+                    for {} lt(src, end) {src := add(src, stride)} {
+                        let side := shl(5, and(branch, 1))
+                        let a := add(add(buffer, 1), side)
+                        let b := sub(add(buffer, 33), side)
+
+                        mstore(a, h0)
+                        mstore(b, and(calldataload(src), not(0xffff)))
+                        h0 := and(keccak256(buffer, 65), not(0xffff))
+
+                        mstore(a, h1)
+                        mstore(b, and(calldataload(add(src, mul(1, batchBytes))), not(0xffff)))
+                        h1 := and(keccak256(buffer, 65), not(0xffff))
+
+                        mstore(a, h2)
+                        mstore(b, and(calldataload(add(src, mul(2, batchBytes))), not(0xffff)))
+                        h2 := and(keccak256(buffer, 65), not(0xffff))
+                        branch := shr(1, branch)
+                    }
+                    mstore(slot, branch)
+                    mstore(add(base, 0), h0)
+                    mstore(add(base, 32), h1)
+                    mstore(add(base, 64), h2)
+                }
+                proofCursor := add(proofCursor, mul(prefix, stride))
+            }
+            for { let level := prefix } lt(level, height) { level := add(level, 1) } {
                 let read := 0
                 let written := 0
                 for { } lt(read, live) { } {
@@ -325,28 +348,45 @@ library LeanVmMerkle {
         );
     }
 
-    function _sortedUnique(uint256 height, uint256[] memory indices)
-        private
-        pure
-        returns (uint256[] memory sorted, uint256 unique)
+
+    /// @dev Sort (leaf, original position) pairs. The caller enforces height < 31.
+    /// The write cursor never passes the read cursor during deduplication.
+    function _indexRows(uint256 height, uint256[] memory indices, uint256[] memory ranks)
+        private pure returns (uint256[] memory sorted, uint256 unique)
     {
+        require(indices.length == ranks.length && indices.length < 2**224, "RANK_LENGTH");
         sorted = new uint256[](indices.length);
-        uint256 limit = uint256(1) << height;
-        for (uint256 i; i < indices.length; ++i) {
-            uint256 value = indices[i];
-            require(value < limit, "MERKLE_INDEX");
-            uint256 j = i;
-            while (j != 0 && sorted[j - 1] > value) {
-                sorted[j] = sorted[j - 1];
-                --j;
+        uint256 badIndex;
+        assembly ("memory-safe") {
+            let start := add(sorted, 32)
+            let n := mload(indices)
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                let x := mload(add(add(indices, 32), shl(5, i)))
+                badIndex := or(badIndex, shr(height, x))
+                let entry := or(shl(224, x), i)
+                let dst := add(start, shl(5, i))
+                for {} gt(dst, start) {} {
+                    let prior := mload(sub(dst, 32))
+                    if iszero(gt(prior, entry)) { break }
+                    mstore(dst, prior)
+                    dst := sub(dst, 32)
+                }
+                mstore(dst, entry)
             }
-            sorted[j] = value;
-        }
-        for (uint256 i; i < sorted.length; ++i) {
-            if (unique == 0 || sorted[i] != sorted[unique - 1]) {
-                sorted[unique++] = sorted[i];
+            let last := not(0)
+            for { let i := 0 } lt(i, n) { i := add(i, 1) } {
+                let entry := mload(add(start, shl(5, i)))
+                let x := shr(224, entry)
+                if iszero(eq(last, x)) {
+                    mstore(add(start, shl(5, unique)), x)
+                    unique := add(unique, 1)
+                    last := x
+                }
+                let pos := and(entry, sub(shl(224, 1), 1))
+                mstore(add(add(ranks, 32), shl(5, pos)), sub(unique, 1))
             }
         }
+        require(badIndex == 0, "MERKLE_INDEX");
     }
 
     function _openCanonicalBatch(
@@ -415,7 +455,43 @@ library LeanVmMerkle {
             let digests := add(hashes, 32)
             let buffer := add(scratch, 32)
             mstore8(buffer, 1)
-            for { let level := 0 } lt(level, height) { level := add(level, 1) } {
+
+            let prefix := height
+            // Sorted unique leaves have distinct ancestors after shifting by
+            // prefix. Only adjacent pairs need comparing.
+            for { let j := 1 } lt(j, live) { j := add(j, 1) } {
+                let here := add(nodeWords, shl(5, j))
+                let diff := xor(mload(here), mload(sub(here, 32)))
+                for {} and(gt(prefix, 0), iszero(shr(prefix, diff))) {} {
+                    prefix := sub(prefix, 1)
+                }
+            }
+            if prefix {
+                // Siblings remain level-major, with one 30-byte slot per live leaf.
+                let stride := mul(30, live)
+                for { let i := 0 } lt(i, live) { i := add(i, 1) } {
+                    let slot := add(nodeWords, shl(5, i))
+                    let branch := mload(slot)
+                    let base := add(digests, mul(i, 32))
+                    let h0 := mload(add(base, 0))
+                    let src := add(add(proof.offset, nextOffset), mul(i, 30))
+                    let end := add(src, mul(prefix, stride))
+                    for {} lt(src, end) {src := add(src, stride)} {
+                        let side := shl(5, and(branch, 1))
+                        let a := add(add(buffer, 1), side)
+                        let b := sub(add(buffer, 33), side)
+
+                        mstore(a, h0)
+                        mstore(b, and(calldataload(src), not(0xffff)))
+                        h0 := and(keccak256(buffer, 65), not(0xffff))
+                        branch := shr(1, branch)
+                    }
+                    mstore(slot, branch)
+                    mstore(add(base, 0), h0)
+                }
+                nextOffset := add(nextOffset, mul(prefix, stride))
+            }
+            for { let level := prefix } lt(level, height) { level := add(level, 1) } {
                 let read := 0
                 let written := 0
                 for { } lt(read, live) { } {
